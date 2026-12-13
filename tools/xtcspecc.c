@@ -15,7 +15,7 @@
 #include "xtchain.h"
 
 
-#define XTCSPECC_VERSION "1.2"
+#define XTCSPECC_VERSION "1.3"
 
 typedef struct _STRING
 {
@@ -27,6 +27,7 @@ typedef struct
 {
     STRING strName;
     STRING strTarget;
+    STRING strVimg;
     int nCallingConvention;
     int nOrdinal;
     int nStackBytes;
@@ -38,6 +39,14 @@ typedef struct
     unsigned nEndVersion;
     int bVersionIncluded;
 } EXPORT;
+
+typedef struct
+{
+    STRING strName;
+    unsigned *anExports;
+    unsigned cMaxExports;
+    unsigned cExports;
+} VMODULE, *PVMODULE;
 
 enum _ARCH
 {
@@ -625,6 +634,496 @@ OutputLine_def(FILE *fileDest,
     return 1;
 }
 
+#define MAX_NAME_LENGTH 8192
+
+EXPORT *gpSortExports;
+
+int
+CompareStrings(const STRING *pstr1,
+               const STRING *pstr2)
+{
+    unsigned int i, len;
+
+    /* Compare byte by byte, in the order the linker sorts export names */
+    len = (pstr1->len < pstr2->len) ? pstr1->len : pstr2->len;
+    for(i = 0; i < len; i++)
+    {
+        if(pstr1->buf[i] != pstr2->buf[i])
+        {
+            return (unsigned char)pstr1->buf[i] - (unsigned char)pstr2->buf[i];
+        }
+    }
+
+    return pstr1->len - pstr2->len;
+}
+
+void
+GetExportName(EXPORT *pexp,
+              PSTRING pstrName)
+{
+    const char *pcAt;
+
+    /* Start with the name from the spec file */
+    *pstrName = pexp->strName;
+
+    /* Skip leading underscore and remove trailing decoration on other architectures */
+    pcAt = ScanToken(pstrName->buf, '@');
+    if((giArch != ARCH_X86) && pcAt &&
+       (pcAt < (pstrName->buf + pstrName->len)) && (pstrName->buf[0] == '_'))
+    {
+        pstrName->buf++;
+        pstrName->len = (int)(pcAt - pstrName->buf);
+    }
+}
+
+int
+CompareExportNames(unsigned nExport1,
+                   unsigned nExport2)
+{
+    STRING strName1, strName2;
+    int result;
+
+    /* Compare the names first */
+    GetExportName(&gpSortExports[nExport1], &strName1);
+    GetExportName(&gpSortExports[nExport2], &strName2);
+    result = CompareStrings(&strName1, &strName2);
+
+    /* Equal names keep the order of the spec file */
+    if(result == 0)
+    {
+        result = (nExport1 > nExport2) - (nExport1 < nExport2);
+    }
+
+    return result;
+}
+
+int
+CompareExports(const void *pv1,
+               const void *pv2)
+{
+    return CompareExportNames(*(const unsigned *)pv1, *(const unsigned *)pv2);
+}
+
+void
+CheckNameLength(EXPORT *pexp,
+                int len)
+{
+    /* Bail out if a formatted name does not fit into its buffer */
+    if((len < 0) || (len >= MAX_NAME_LENGTH))
+    {
+        fprintf(stderr, "ERROR: %s line %d: name too long\n",
+                pszSourceFileName, pexp->nNumber);
+        exit(-1);
+    }
+}
+
+void
+GetTargetName(EXPORT *pexp,
+              PSTRING pstrTarget)
+{
+    static char szBuffer[MAX_NAME_LENGTH];
+    int len;
+
+    /* Default to the export name itself */
+    GetExportName(pexp, pstrTarget);
+
+    if(gbImportLib)
+    {
+        /* Redirect to a stub function, like for an import library */
+        len = snprintf(szBuffer, sizeof(szBuffer), "_stub_%.*s",
+                       pstrTarget->len, pstrTarget->buf);
+    }
+    else if(pexp->strTarget.buf && (pexp->strName.buf[0] != '?'))
+    {
+        /* Redirect to the given target */
+        *pstrTarget = pexp->strTarget;
+        return;
+    }
+    else if(((pexp->uFlags & FL_STUB) || (pexp->nCallingConvention == CCONV_STUB)) &&
+            (pexp->strName.buf[0] == '?'))
+    {
+        /* C++ stubs are forwarded to C stubs */
+        len = snprintf(szBuffer, sizeof(szBuffer), "stub_function%d", pexp->nNumber);
+    }
+    else if(gbTracing && ((pexp->uFlags & FL_NORELAY) == 0) &&
+            (pexp->nCallingConvention == CCONV_STDCALL) &&
+            (pexp->strName.buf[0] != '?'))
+    {
+        /* Redirect it to the relay-tracing trampoline */
+        len = snprintf(szBuffer, sizeof(szBuffer), "$relaytrace$%.*s",
+                       pexp->strName.len, pexp->strName.buf);
+    }
+    else
+    {
+        return;
+    }
+
+    CheckNameLength(pexp, len);
+    pstrTarget->buf = szBuffer;
+    pstrTarget->len = len;
+}
+
+void
+GetSymbolName(EXPORT *pexp,
+              PSTRING pstrSymbol)
+{
+    static char szBuffer[MAX_NAME_LENGTH];
+    const char *pcAt;
+    int len;
+
+    /* Start with the target of the export */
+    GetTargetName(pexp, pstrSymbol);
+
+    /* Only i686 decorates symbol names */
+    if(giArch != ARCH_X86)
+    {
+        return;
+    }
+
+    /* Mangled and already decorated names are used as is */
+    pcAt = ScanToken(pstrSymbol->buf, '@');
+    if(((pstrSymbol->len > 0) && (pstrSymbol->buf[0] == '?')) ||
+       (pcAt && (pcAt < (pstrSymbol->buf + pstrSymbol->len))))
+    {
+        return;
+    }
+
+    /* Add the decoration of the calling convention */
+    switch(pexp->nCallingConvention)
+    {
+        case CCONV_STDCALL:
+            len = snprintf(szBuffer, sizeof(szBuffer), "_%.*s@%d",
+                           pstrSymbol->len, pstrSymbol->buf, pexp->nStackBytes);
+            break;
+
+        case CCONV_FASTCALL:
+            len = snprintf(szBuffer, sizeof(szBuffer), "@%.*s@%d",
+                           pstrSymbol->len, pstrSymbol->buf, pexp->nStackBytes);
+            break;
+
+        default:
+            len = snprintf(szBuffer, sizeof(szBuffer), "_%.*s",
+                           pstrSymbol->len, pstrSymbol->buf);
+            break;
+    }
+
+    CheckNameLength(pexp, len);
+    pstrSymbol->buf = szBuffer;
+    pstrSymbol->len = len;
+}
+
+int
+IsForwarder(EXPORT *pexp)
+{
+    /* Like in a def file, a redirection to another module contains a dot */
+    return (pexp->strTarget.buf != NULL) && (pexp->strName.buf[0] != '?') &&
+           (ScanToken(pexp->strTarget.buf, '.') != NULL);
+}
+
+void
+OutputQuoted(FILE *fileDest,
+             PSTRING pstr)
+{
+    unsigned int i;
+    char chr;
+
+    /* Print the string in quotes, escaping quotes and backslashes */
+    fprintf(fileDest, "\"");
+    for(i = 0; (int)i < pstr->len; i++)
+    {
+        chr = pstr->buf[i];
+        if((chr == '"') || (chr == '\\'))
+        {
+            fprintf(fileDest, "\\");
+        }
+        fprintf(fileDest, "%c", chr);
+    }
+    fprintf(fileDest, "\"");
+}
+
+int
+BuildModules(EXPORT *pexports,
+             unsigned cExports,
+             PVMODULE *ppmodules,
+             unsigned *pcModules)
+{
+    PVMODULE pmodules = NULL, pmod;
+    unsigned cModules = 0, cMaxModules = 0, cUnique;
+    unsigned i, j;
+    unsigned *anExports;
+    const char *pc, *pcEnd, *pcName;
+    STRING strName, strLastName;
+
+    *ppmodules = NULL;
+    *pcModules = 0;
+
+    /* Add every export to the modules it belongs to */
+    for(i = 0; i < cExports; i++)
+    {
+        /* Skip exports without a module and exports excluded by the version */
+        if((pexports[i].strVimg.len == 0) || !pexports[i].bVersionIncluded)
+        {
+            continue;
+        }
+
+        pc = pexports[i].strVimg.buf;
+        pcEnd = pc + pexports[i].strVimg.len;
+
+        /* Loop all modules in the list */
+        while(pc < pcEnd)
+        {
+            /* Get the next module name */
+            pcName = pc;
+            while((pc < pcEnd) && (*pc != ','))
+            {
+                pc++;
+            }
+
+            strName.buf = pcName;
+            strName.len = (int)(pc - pcName);
+
+            /* Find the module */
+            for(j = 0; j < cModules; j++)
+            {
+                if(CompareStrings(&pmodules[j].strName, &strName) == 0)
+                {
+                    break;
+                }
+            }
+
+            /* Add the module if it is not known yet */
+            if(j == cModules)
+            {
+                if(cModules == cMaxModules)
+                {
+                    cMaxModules = (cMaxModules == 0) ? 16 : 2 * cMaxModules;
+                    pmodules = realloc(pmodules, cMaxModules * sizeof(VMODULE));
+                    if(pmodules == NULL)
+                    {
+                        fprintf(stderr, "ERROR: failed to allocate module array\n");
+                        return -1;
+                    }
+                }
+
+                pmod = &pmodules[cModules++];
+                pmod->strName = strName;
+                pmod->anExports = NULL;
+                pmod->cMaxExports = 0;
+                pmod->cExports = 0;
+            }
+
+            /* Add the export to the module */
+            pmod = &pmodules[j];
+            if(pmod->cExports == pmod->cMaxExports)
+            {
+                pmod->cMaxExports = (pmod->cMaxExports == 0) ? 64 : 2 * pmod->cMaxExports;
+                anExports = realloc(pmod->anExports, pmod->cMaxExports * sizeof(unsigned));
+                if(anExports == NULL)
+                {
+                    fprintf(stderr, "ERROR: failed to allocate export array\n");
+                    return -1;
+                }
+                pmod->anExports = anExports;
+            }
+            pmod->anExports[pmod->cExports++] = i;
+
+            /* Skip the comma */
+            pc++;
+        }
+    }
+
+    /* Sort the exports of each module by name */
+    gpSortExports = pexports;
+    for(j = 0; j < cModules; j++)
+    {
+        pmod = &pmodules[j];
+        qsort(pmod->anExports, pmod->cExports, sizeof(unsigned), CompareExports);
+
+        /* Keep the first export of each name only, like the linker does */
+        cUnique = 0;
+        for(i = 0; i < pmod->cExports; i++)
+        {
+            GetExportName(&pexports[pmod->anExports[i]], &strName);
+            if((cUnique == 0) || (CompareStrings(&strLastName, &strName) != 0))
+            {
+                pmod->anExports[cUnique++] = pmod->anExports[i];
+                strLastName = strName;
+            }
+        }
+
+        pmod->cExports = cUnique;
+    }
+
+    *ppmodules = pmodules;
+    *pcModules = cModules;
+    return 0;
+}
+
+void
+OutputModule_vimage(FILE *fileDest,
+                    PVMODULE pmod,
+                    EXPORT *pexports,
+                    unsigned nModule)
+{
+    EXPORT *pexp;
+    STRING strName, strSymbol;
+    unsigned i;
+
+    /* IMAGE_EXPORT_DIRECTORY */
+    fprintf(fileDest, "    /* Module: %.*s */\n", pmod->strName.len, pmod->strName.buf);
+    fprintf(fileDest, "    .balign 4\n");
+    fprintf(fileDest, "__vimg_m%u_dir:\n", nModule);
+    fprintf(fileDest, "    .long 0\n");
+    fprintf(fileDest, "    .long 0\n");
+    fprintf(fileDest, "    .short 0, 0\n");
+    fprintf(fileDest, "    .rva __vimg_m%u_name\n", nModule);
+    fprintf(fileDest, "    .long 1\n");
+    fprintf(fileDest, "    .long %u\n", pmod->cExports);
+    fprintf(fileDest, "    .long %u\n", pmod->cExports);
+    fprintf(fileDest, "    .rva __vimg_m%u_eat\n", nModule);
+    fprintf(fileDest, "    .rva __vimg_m%u_npt\n", nModule);
+    fprintf(fileDest, "    .rva __vimg_m%u_ord\n", nModule);
+
+    /* AddressOfFunctions */
+    fprintf(fileDest, "__vimg_m%u_eat:\n", nModule);
+    for(i = 0; i < pmod->cExports; i++)
+    {
+        pexp = &pexports[pmod->anExports[i]];
+        GetExportName(pexp, &strName);
+
+        if(IsForwarder(pexp))
+        {
+            /* Reference the forwarder string inside this directory */
+            fprintf(fileDest, "    .rva __vimg_m%u_fwd%u /* %.*s */\n",
+                    nModule, i, strName.len, strName.buf);
+        }
+        else
+        {
+            /* Reference the implementation of the export in this image */
+            GetSymbolName(pexp, &strSymbol);
+            fprintf(fileDest, "    .rva ");
+            OutputQuoted(fileDest, &strSymbol);
+            if(CompareStrings(&strSymbol, &strName) != 0)
+            {
+                fprintf(fileDest, " /* %.*s */", strName.len, strName.buf);
+            }
+            fprintf(fileDest, "\n");
+        }
+    }
+
+    /* AddressOfNames */
+    fprintf(fileDest, "__vimg_m%u_npt:\n", nModule);
+    for(i = 0; i < pmod->cExports; i++)
+    {
+        fprintf(fileDest, "    .rva __vimg_m%u_str%u\n", nModule, i);
+    }
+
+    /* AddressOfNameOrdinals */
+    fprintf(fileDest, "__vimg_m%u_ord:\n", nModule);
+    for(i = 0; i < pmod->cExports; i++)
+    {
+        if((i % 8) == 0)
+        {
+            fprintf(fileDest, "    .short %u", i);
+        }
+        else
+        {
+            fprintf(fileDest, ", %u", i);
+        }
+
+        if(((i % 8) == 7) || (i == pmod->cExports - 1))
+        {
+            fprintf(fileDest, "\n");
+        }
+    }
+
+    /* Export names */
+    for(i = 0; i < pmod->cExports; i++)
+    {
+        pexp = &pexports[pmod->anExports[i]];
+        GetExportName(pexp, &strName);
+        fprintf(fileDest, "__vimg_m%u_str%u:\n", nModule, i);
+        fprintf(fileDest, "    .asciz ");
+        OutputQuoted(fileDest, &strName);
+        fprintf(fileDest, "\n");
+    }
+
+    /* Forwarder strings */
+    for(i = 0; i < pmod->cExports; i++)
+    {
+        pexp = &pexports[pmod->anExports[i]];
+        if(IsForwarder(pexp))
+        {
+            fprintf(fileDest, "__vimg_m%u_fwd%u:\n", nModule, i);
+            fprintf(fileDest, "    .asciz ");
+            OutputQuoted(fileDest, &pexp->strTarget);
+            fprintf(fileDest, "\n");
+        }
+    }
+
+    /* Name of the module, shared with the module table entry */
+    fprintf(fileDest, "__vimg_m%u_name:\n", nModule);
+    fprintf(fileDest, "    .asciz ");
+    OutputQuoted(fileDest, &pmod->strName);
+    fprintf(fileDest, "\n__vimg_m%u_end:\n", nModule);
+}
+
+int
+Output_vimage(FILE *fileDest,
+              EXPORT *pexports,
+              unsigned cExports)
+{
+    PVMODULE pmodules, pmod;
+    unsigned cModules, i;
+
+    fprintf(fileDest, "/* This file is generated automatically by %s, do not edit! */\n\n",
+            pszExecName);
+
+    /* Collect the modules and their exports */
+    if(BuildModules(pexports, cExports, &pmodules, &cModules) == -1)
+    {
+        return -1;
+    }
+
+    if(cModules > 0)
+    {
+        fprintf(fileDest, "    .section .vimage,\"dr\"\n\n");
+
+        /* MODULE_TABLE_HEADER */
+        fprintf(fileDest, "    /* MODULE_TABLE_HEADER */\n__vimg_header:\n");
+        fprintf(fileDest, "    .long 0x474D4956\n");
+        fprintf(fileDest, "    .short 1\n");
+        fprintf(fileDest, "    .short __vimg_header_end - __vimg_header\n");
+        fprintf(fileDest, "    .long 12\n");
+        fprintf(fileDest, "    .long %u\n", cModules);
+        fprintf(fileDest, "__vimg_header_end:\n\n");
+
+        /* MODULE_TABLE_ENTRY */
+        for(i = 0; i < cModules; i++)
+        {
+            pmod = &pmodules[i];
+            fprintf(fileDest, "    /* Module: %.*s */\n", pmod->strName.len, pmod->strName.buf);
+            fprintf(fileDest, "    .rva __vimg_m%u_name\n", i);
+            fprintf(fileDest, "    .rva __vimg_m%u_dir\n", i);
+            fprintf(fileDest, "    .long __vimg_m%u_end - __vimg_m%u_dir\n\n", i, i);
+        }
+
+        /* Export directories */
+        for(i = 0; i < cModules; i++)
+        {
+            OutputModule_vimage(fileDest, &pmodules[i], pexports, i);
+        }
+    }
+
+    for(i = 0; i < cModules; i++)
+    {
+        free(pmodules[i].anExports);
+    }
+    free(pmodules);
+
+    return 1;
+}
+
 void
 Fatalv(const char* filename,
        unsigned nLine,
@@ -731,6 +1230,8 @@ ParseFile(char* pcStart,
         exp.strName.len = 0;
         exp.strTarget.buf = NULL;
         exp.strTarget.len = 0;
+        exp.strVimg.buf = NULL;
+        exp.strVimg.len = 0;
         exp.nArgCount = 0;
         exp.uFlags = 0;
         exp.nNumber++;
@@ -864,6 +1365,29 @@ ParseFile(char* pcStart,
                 {
                     included = 0;
                 }
+            }
+            else if(CompareToken(pc, "-vimg="))
+            {
+                exp.strVimg.buf = pc + 6;
+                pc += 5;
+
+                /* Skip the module list */
+                do
+                {
+                    pc++;
+                    if(*pc <= ',')
+                    {
+                        Fatal(pszSourceFileName, nLine, pcLine, pc, 1, "Missing module name");
+                    }
+
+                    /* Skip to next module or end */
+                    while(*pc > ',')
+                    {
+                        pc++;
+                    }
+                } while(*pc == ',');
+
+                exp.strVimg.len = (int)(pc - exp.strVimg.buf);
             }
             else if(CompareToken(pc, "-version="))
             {
@@ -1195,6 +1719,7 @@ void usage(void)
            "  -h --help               print this help screen\n"
            "  -d=<file>               generate a def file\n"
            "  -s=<file>               generate a stub file\n"
+           "  -v=<file>               generate a virtual module table (.S file)\n"
            "  -n=<name>               name of the dll\n"
            "  -a=<arch>               set architecture to one of: aarch64, armv7, i686, x86_64\n"
            "  --implib                generate a def file for an import library\n"
@@ -1209,9 +1734,11 @@ int main(int argc,
 {
     size_t nFileSize;
     char *pszSource, *pszDefFileName = NULL, *pszStubFileName = NULL;
+    char *pszVimageFileName = NULL;
     const char* pszVersionOption = "--version=0x";
     char achDllName[40];
     FILE *file;
+    int nResult;
     unsigned cExports = 0, i;
     EXPORT *pexports;
 
@@ -1244,6 +1771,10 @@ int main(int argc,
         else if(argv[i][1] == 's' && argv[i][2] == '=')
         {
             pszStubFileName = argv[i] + 3;
+        }
+        else if(argv[i][1] == 'v' && argv[i][2] == '=')
+        {
+            pszVimageFileName = argv[i] + 3;
         }
         else if(argv[i][1] == 'n' && argv[i][2] == '=')
         {
@@ -1420,6 +1951,26 @@ int main(int argc,
         }
 
         fclose(file);
+    }
+
+    if(pszVimageFileName)
+    {
+        /* Open output file */
+        file = fopen(pszVimageFileName, "w");
+        if(!file)
+        {
+            fprintf(stderr, "error: could not open output file %s\n", pszVimageFileName);
+            return -5;
+        }
+
+        nResult = Output_vimage(file, pexports, cExports);
+
+        fclose(file);
+
+        if(nResult == -1)
+        {
+            return -1;
+        }
     }
 
     free(pexports);
