@@ -162,6 +162,29 @@ ScanToken(const char *token,
     return 0;
 }
 
+static
+const char *
+ScanVersion(const char *pc,
+            unsigned *pversion)
+{
+    char *pcEnd;
+
+    /* Require the 0x prefix and at least one hexadecimal digit */
+    if((pc[0] != '0') || (pc[1] != 'x'))
+    {
+        return 0;
+    }
+
+    /* Now get the version number */
+    *pversion = strtoul(pc, &pcEnd, 16);
+    if(pcEnd < (pc + 3))
+    {
+        return 0;
+    }
+
+    return pcEnd;
+}
+
 const char *
 NextLine(const char *pc)
 {
@@ -1401,6 +1424,7 @@ ParseFile(char* pcStart,
             else if(CompareToken(pc, "-version="))
             {
                 const char *pcVersionStart = pc + 9;
+                const char *pcNext;
 
                 /* Default to not included */
                 exp.bVersionIncluded = 0;
@@ -1410,13 +1434,19 @@ ParseFile(char* pcStart,
                 do
                 {
                     unsigned version, endversion;
+                    int nLength;
 
-                    /* Optionally skip leading '0x' */
+                    /* Get the version number */
                     pc++;
-                    if((pc[0] == '0') && (pc[1] == 'x')) pc += 2;
-
-                    /* Now get the version number */
-                    endversion = version = strtoul(pc, (char**)&pc, 16);
+                    nLength = TokenLength(pc);
+                    pcNext = ScanVersion(pc, &version);
+                    if(!pcNext)
+                    {
+                        Fatal(pszSourceFileName, nLine, pcLine, pc, (nLength > 0) ? nLength : 1,
+                              "Expected hexadecimal version number");
+                    }
+                    pc = pcNext;
+                    endversion = version;
 
                     /* Check if it's a range */
                     if(pc[0] == '+')
@@ -1426,10 +1456,16 @@ ParseFile(char* pcStart,
                     }
                     else if(pc[0] == '-')
                     {
-                        /* Optionally skip leading '0x' */
+                        /* Get the version number the range ends with */
                         pc++;
-                        if((pc[0] == '0') && (pc[1] == 'x')) pc += 2;
-                        endversion = strtoul(pc, (char**)&pc, 16);
+                        nLength = TokenLength(pc);
+                        pcNext = ScanVersion(pc, &endversion);
+                        if(!pcNext)
+                        {
+                            Fatal(pszSourceFileName, nLine, pcLine, pc, (nLength > 0) ? nLength : 1,
+                                  "Expected hexadecimal version number");
+                        }
+                        pc = pcNext;
                     }
 
                     /* Check for degenerate range */
@@ -1443,6 +1479,13 @@ ParseFile(char* pcStart,
                               "Invalid version range");
                     }
 
+                    /* Only another range or the end of the option may follow */
+                    if((*pc != ',') && !IsSeparator(*pc))
+                    {
+                        Fatal(pszSourceFileName, nLine, pcLine, pc, TokenLength(pc),
+                              "Unexpected character(s) after version");
+                    }
+
                     exp.nStartVersion = version;
                     exp.nEndVersion = endversion;
 
@@ -1452,10 +1495,6 @@ ParseFile(char* pcStart,
                     {
                         exp.bVersionIncluded = 1;
                     }
-
-                    /* Skip to next arch or end */
-                    while(*pc > ',') pc++;
-
                 } while(*pc == ',');
             }
             else if(CompareToken(pc, "-private"))
@@ -1755,7 +1794,8 @@ int main(int argc,
     size_t nFileSize;
     char *pszSource, *pszDefFileName = NULL, *pszStubFileName = NULL;
     char *pszVimageFileName = NULL;
-    const char* pszVersionOption = "--version=0x";
+    const char* pszVersionOption = "--version=";
+    const char* pcVersion;
     char achDllName[40];
     FILE *file;
     int nResult;
@@ -1806,7 +1846,13 @@ int main(int argc,
         }
         else if(strncasecmp(argv[i], pszVersionOption, strlen(pszVersionOption)) == 0)
         {
-            guOsVersion = strtoul(argv[i] + strlen(pszVersionOption), NULL, 16);
+            /* The version must be a hexadecimal number */
+            pcVersion = ScanVersion(argv[i] + strlen(pszVersionOption), &guOsVersion);
+            if(!pcVersion || *pcVersion)
+            {
+                fprintf(stderr, "Invalid version: %s\n", argv[i]);
+                return -1;
+            }
         }
         else if(strcasecmp(argv[i], "--implib") == 0)
         {
