@@ -16,6 +16,7 @@
 
 
 #define XTCSPECC_VERSION "1.3"
+#define MAX_ARGUMENTS 30
 
 typedef struct _STRING
 {
@@ -32,7 +33,7 @@ typedef struct
     int nOrdinal;
     int nStackBytes;
     int nArgCount;
-    int anArgs[30];
+    int anArgs[MAX_ARGUMENTS];
     unsigned int uFlags;
     int nNumber;
     unsigned nStartVersion;
@@ -70,7 +71,7 @@ char *gpszUnderscore = "";
 int gbDebug;
 unsigned guOsVersion = 0x502;
 
-#define DbgPrint(...) (!gbDebug || fprintf(stderr, __VA_ARGS__))
+#define DbgPrint(...) ((void)(!gbDebug || fprintf(stderr, __VA_ARGS__)))
 
 enum
 {
@@ -112,30 +113,6 @@ const char* astrCallingConventions[] =
     "FASTCALL",
     "THISCALL",
     "EXTERN"
-};
-
-/*
- * List of OLE exports that should be PRIVATE and not be assigned an ordinal.
- * In case these conditions are not met when linking with MS LINK.EXE, warnings
- * LNK4104 and LNK4222 respectively are emitted.
- */
-static const char* astrOlePrivateExports[] =
-{
-    "DllCanUnloadNow",
-    "DllGetClassObject",
-    "DllGetClassFactoryFromClassString",
-    "DllGetDocumentation",
-    "DllInitialize",
-    "DllInstall",
-    "DllRegisterServer",
-    "DllRegisterServerEx",
-    "DllRegisterServerExW",
-    "DllUnload",
-    "DllUnregisterServer",
-    "RasCustomDeleteEntryNotify",
-    "RasCustomDial",
-    "RasCustomDialDlg",
-    "RasCustomEntryDlg",
 };
 
 static
@@ -484,6 +461,43 @@ OutputHeader_def(FILE *file,
             libname);
 }
 
+int
+GetStackBytes(EXPORT *pexp)
+{
+    const char *pc, *pcAt = NULL;
+
+    /* Find the last at sign of the name, ignoring C++ mangled names */
+    if((pexp->strName.len > 0) && (pexp->strName.buf[0] != '?'))
+    {
+        for(pc = pexp->strName.buf; pc < (pexp->strName.buf + pexp->strName.len); pc++)
+        {
+            if(*pc == '@')
+            {
+                pcAt = pc;
+            }
+        }
+    }
+
+    /* A decorated name carries the size of the argument list */
+    if(pcAt && (pcAt > pexp->strName.buf))
+    {
+        for(pc = pcAt + 1; pc < (pexp->strName.buf + pexp->strName.len); pc++)
+        {
+            if((*pc < '0') || (*pc > '9'))
+            {
+                break;
+            }
+        }
+
+        if(pc > (pcAt + 1))
+        {
+            return atoi(pcAt + 1);
+        }
+    }
+
+    return pexp->nStackBytes;
+}
+
 void
 PrintName(FILE *fileDest,
           EXPORT *pexp,
@@ -492,7 +506,7 @@ PrintName(FILE *fileDest,
 {
     const char *pcName = pstr->buf;
     int nNameLength = pstr->len;
-    const char* pcDot, *pcAt;
+    const char* pcAt;
     char namebuffer[19];
 
     if((nNameLength == 1) && (pcName[0] == '@'))
@@ -521,19 +535,6 @@ PrintName(FILE *fileDest,
             ((pexp->nCallingConvention == CCONV_STDCALL) ||
              (pexp->nCallingConvention == CCONV_FASTCALL)))
     {
-        /* Scan for a dll forwarding dot */
-        pcDot = ScanToken(pcName, '.');
-        if(pcDot)
-        {
-            /* First print the dll name, followed by a dot */
-            nNameLength = (int)(pcDot - pcName);
-            fprintf(fileDest, "%.*s.", nNameLength, pcName);
-
-            /* Now the actual function name */
-            pcName = pcDot + 1;
-            nNameLength = pexp->strTarget.len - nNameLength - 1;
-        }
-
         /* Does the string already have decoration? */
         pcAt = ScanToken(pcName, '@');
         if(pcAt && (pcAt < (pcName + nNameLength)))
@@ -543,14 +544,10 @@ PrintName(FILE *fileDest,
         }
         else
         {
-            /* Print the prefix, but skip it for stdcall */
-            if(pexp->nCallingConvention != CCONV_STDCALL)
-            {
-                fprintf(fileDest, "%c", pexp->nCallingConvention == CCONV_FASTCALL ? '@' : '_');
-            }
-
-            /* Print the name with trailing decoration */
-            fprintf(fileDest, "%.*s@%d", nNameLength, pcName, pexp->nStackBytes);
+            /* Print the name with the prefix and the decoration of the calling convention */
+            fprintf(fileDest, "%c%.*s@%d",
+                    (pexp->nCallingConvention == CCONV_FASTCALL) ? '@' : '_',
+                    nNameLength, pcName, GetStackBytes(pexp));
         }
     }
     else
@@ -586,9 +583,9 @@ OutputLine_def(FILE *fileDest,
         {
             fprintf(fileDest, "=");
 
-            /* If the original name was decorated, use decoration in the forwarder as well */
+            /* If the original name was decorated, decorate the target as well, forwarders excepted */
             if((giArch == ARCH_X86) && ScanToken(pexp->strName.buf, '@') &&
-                !ScanToken(pexp->strTarget.buf, '@') &&
+                !ScanToken(pexp->strTarget.buf, '@') && !ScanToken(pexp->strTarget.buf, '.') &&
                 ((pexp->nCallingConvention == CCONV_STDCALL) ||
                 (pexp->nCallingConvention == CCONV_FASTCALL)) )
             {
@@ -661,10 +658,23 @@ void
 GetExportName(EXPORT *pexp,
               PSTRING pstrName)
 {
+    static char szBuffers[4][19];
+    static unsigned int nBuffer;
     const char *pcAt;
+    char *szBuffer;
 
     /* Start with the name from the spec file */
     *pstrName = pexp->strName;
+
+    /* An ordinal only export is named after its ordinal, like in a def file */
+    if((pstrName->len == 1) && (pstrName->buf[0] == '@'))
+    {
+        /* Rotate the buffers, as callers may hold more than one name */
+        szBuffer = szBuffers[nBuffer++ % 4];
+        pstrName->len = snprintf(szBuffer, sizeof(szBuffers[0]), "ordinal%d", pexp->nOrdinal);
+        pstrName->buf = szBuffer;
+        return;
+    }
 
     /* Skip leading underscore and remove trailing decoration on other architectures */
     pcAt = ScanToken(pstrName->buf, '@');
@@ -769,7 +779,7 @@ GetSymbolName(EXPORT *pexp,
 {
     static char szBuffer[MAX_NAME_LENGTH];
     const char *pcAt;
-    int len;
+    int len, nStackBytes;
 
     /* Start with the target of the export */
     GetTargetName(pexp, pstrSymbol);
@@ -789,16 +799,17 @@ GetSymbolName(EXPORT *pexp,
     }
 
     /* Add the decoration of the calling convention */
+    nStackBytes = GetStackBytes(pexp);
     switch(pexp->nCallingConvention)
     {
         case CCONV_STDCALL:
             len = snprintf(szBuffer, sizeof(szBuffer), "_%.*s@%d",
-                           pstrSymbol->len, pstrSymbol->buf, pexp->nStackBytes);
+                           pstrSymbol->len, pstrSymbol->buf, nStackBytes);
             break;
 
         case CCONV_FASTCALL:
             len = snprintf(szBuffer, sizeof(szBuffer), "@%.*s@%d",
-                           pstrSymbol->len, pstrSymbol->buf, pexp->nStackBytes);
+                           pstrSymbol->len, pstrSymbol->buf, nStackBytes);
             break;
 
         default:
@@ -1136,13 +1147,13 @@ Fatalv(const char* filename,
     unsigned i, errorpos, len;
     const char* pcLineEnd;
 
-    /* Get the length of the line */
+    /* Get the length of the line, which may be the last one without a line break */
     pcLineEnd = strpbrk(pcLine, "\r\n");
-    len = (unsigned)(pcLineEnd - pcLine);
+    len = pcLineEnd ? (unsigned)(pcLineEnd - pcLine) : (unsigned)strlen(pcLine);
 
     if(pc == NULL)
     {
-        pc = pcLine + len - 1;
+        pc = pcLine + len - (len > 0);
         errorlen = 1;
     }
 
@@ -1191,7 +1202,6 @@ Fatal(const char* filename,
 
 EXPORT *
 ParseFile(char* pcStart,
-          FILE *fileDest,
           unsigned *cExports)
 {
     EXPORT *pexports;
@@ -1199,7 +1209,6 @@ ParseFile(char* pcStart,
     int cLines, nLine;
     EXPORT exp;
     int included;
-    unsigned int i;
 
     *cExports = 0;
 
@@ -1530,6 +1539,12 @@ ParseFile(char* pcStart,
             exp.nStackBytes = 0;
             while(*pc >= '0')
             {
+                /* Bail out before the argument array is full */
+                if(exp.nArgCount >= MAX_ARGUMENTS)
+                {
+                    Fatal(pszSourceFileName, nLine, pcLine, pc, 0, "Too many arguments");
+                }
+
                 if(CompareToken(pc, "long"))
                 {
                     exp.nStackBytes += 4;
@@ -1618,6 +1633,11 @@ ParseFile(char* pcStart,
                     exp.nArgCount =  exp.nStackBytes / 4;
                     exp.nCallingConvention = CCONV_STDCALL;
                     exp.uFlags |= FL_STUB;
+                    if(exp.nArgCount > MAX_ARGUMENTS)
+                    {
+                        Fatal(pszSourceFileName, nLine, pcLine, p, 0, "Too many arguments");
+                    }
+
                     for(i = 0; i < exp.nArgCount; i++)
                     {
                         exp.anArgs[i] = ARG_LONG;
@@ -1798,11 +1818,6 @@ int main(int argc,
         }
         else if(strcasecmp(argv[i], "--with-tracing") == 0)
         {
-            if(!pszStubFileName)
-            {
-                fprintf(stderr, "Error: cannot use --with-tracing without -s option.\n");
-                return -1;
-            }
             gbTracing = 1;
         }
         else
@@ -1810,6 +1825,19 @@ int main(int argc,
             fprintf(stderr, "Unrecognized option: %s\n", argv[i]);
             return -1;
         }
+    }
+
+    if(i >= (unsigned)argc)
+    {
+        fprintf(stderr, "Error: no spec file specified.\n");
+        return -1;
+    }
+
+    /* The stub file may be given after the tracing option */
+    if(gbTracing && !pszStubFileName)
+    {
+        fprintf(stderr, "Error: cannot use --with-tracing without -s option.\n");
+        return -1;
     }
 
     if(pszArchString)
@@ -1904,7 +1932,13 @@ int main(int argc,
     /* Zero terminate the source */
     pszSource[nFileSize] = '\0';
 
-    pexports = ParseFile(pszSource, file, &cExports);
+    /* Skip the UTF-8 byte order mark */
+    if((nFileSize >= 3) && (memcmp(pszSource, "\xEF\xBB\xBF", 3) == 0))
+    {
+        pszSource += 3;
+    }
+
+    pexports = ParseFile(pszSource, &cExports);
     if(pexports == NULL)
     {
         fprintf(stderr, "error: could not parse file!\n");
